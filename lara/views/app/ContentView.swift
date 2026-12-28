@@ -340,6 +340,7 @@ struct ContentView: View {
     }
 
     private func installBootstrap() {
+        guard !bootstrapInstalling else { return }
         bootstrapInstalling = true
         bootstrapError = nil
 

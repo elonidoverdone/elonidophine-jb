@@ -274,8 +274,9 @@ class BootstrapInstaller {
 
                 var tarData: Data
                 if name.hasSuffix(".gz") || name.hasSuffix(".xz") || name.hasSuffix(".zst") {
-                    // Try decompressing with zlib for .gz
                     if name.hasSuffix(".gz"), let decompressed = decompressGzip(Data(memberData)) {
+                        tarData = decompressed
+                    } else if name.hasSuffix(".xz"), let decompressed = decompressXZ(Data(memberData)) {
                         tarData = decompressed
                     } else {
                         log("Cannot decompress \(name) — unsupported format")
@@ -386,6 +387,46 @@ class BootstrapInstaller {
             offset += 512 + blocks * 512
         }
         return count
+    }
+
+    private static func decompressXZ(_ input: Data) -> Data? {
+        // XZ format: magic bytes fd 37 7a 58 5a 00
+        guard input.count > 12,
+              input[0] == 0xFD, input[1] == 0x37, input[2] == 0x7A,
+              input[3] == 0x58, input[4] == 0x5A, input[5] == 0x00 else {
+            log("Not a valid XZ file")
+            return nil
+        }
+
+        // XZ contains LZMA2 stream. Apple's COMPRESSION_LZMA handles raw LZMA.
+        // We need to skip the XZ header/footer and find the LZMA2 stream.
+        // Simpler approach: try progressively larger buffers with COMPRESSION_LZMA
+        let rawData = input
+
+        // Try multiple buffer sizes since we don't know uncompressed size
+        for multiplier in [4, 8, 16, 32, 64] {
+            let expectedSize = rawData.count * multiplier
+            var output = Data(count: expectedSize)
+            let result = output.withUnsafeMutableBytes { outBuf -> Int in
+                rawData.withUnsafeBytes { inBuf -> Int in
+                    guard let inPtr = inBuf.baseAddress, let outPtr = outBuf.baseAddress else { return 0 }
+                    return compression_decode_buffer(
+                        outPtr.assumingMemoryBound(to: UInt8.self), expectedSize,
+                        inPtr.assumingMemoryBound(to: UInt8.self), rawData.count,
+                        nil,
+                        COMPRESSION_LZMA
+                    )
+                }
+            }
+            if result > 0 && result < expectedSize {
+                output.count = result
+                log("XZ decompressed: \(input.count) -> \(result) bytes")
+                return output
+            }
+        }
+
+        log("XZ decompression failed with all buffer sizes")
+        return nil
     }
 
     private static func decompressGzip(_ input: Data) -> Data? {
