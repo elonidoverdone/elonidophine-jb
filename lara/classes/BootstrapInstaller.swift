@@ -16,10 +16,10 @@ struct BootstrapResult {
 
 class BootstrapInstaller {
 
-    // Roothide bootstrap (zip, arm64e, iOS 15+)
-    static let bootstrapURL = "https://github.com/roothide/Bootstrap/releases/latest/download/bootstrap.zip"
-    // Sileo nightly .deb
-    static let sileoDebURL = "https://github.com/roothide/Sileo/releases/latest/download/Sileo.deb"
+    // Procursus bootstrap repackaged as zip (from our release)
+    static let bootstrapURL = "https://github.com/elonidoverdone/elonidophine-jb/releases/download/v1.0.0/bootstrap.zip"
+    // Sileo latest .deb
+    static let sileoDebURL = "https://github.com/Sileo/Sileo/releases/latest/download/org.coolstar.sileo_2.6_iphoneos-arm64.deb"
 
     static let bootstrapPath = "/var/jb"
     static let jbBase = "/var/containers/Bundle/.jb"
