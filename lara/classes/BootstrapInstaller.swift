@@ -328,6 +328,14 @@ class BootstrapInstaller {
                 resultPath = destPath.path
                 let size = (try? FileManager.default.attributesOfItem(atPath: destPath.path)[.size] as? Int) ?? 0
                 log("Downloaded: \(name) (\(size) bytes)")
+                // Verify it's actually a zip (not an HTML error page)
+                if name.hasSuffix(".zip"), let check = try? Data(contentsOf: destPath, options: .mappedIfSafe) {
+                    if check.count < 4 || check[0] != 0x50 || check[1] != 0x4B {
+                        log("ERROR: Downloaded file is not a valid zip (got HTML?). First bytes: \(Array(check.prefix(16)))")
+                        try? FileManager.default.removeItem(at: destPath)
+                        return
+                    }
+                }
             } catch {
                 log("Save failed: \(error)")
             }
