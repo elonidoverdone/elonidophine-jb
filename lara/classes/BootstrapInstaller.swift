@@ -150,12 +150,51 @@ class BootstrapInstaller {
         let count = copyTreePOSIX(localRoot: sileoAppLocal, remotePath: "\(jbBase)/Applications/Sileo.app")
         log("Sileo: copied \(count) files")
 
-        // Run uicache via posix_spawn if available
+        // Register Sileo via LSApplicationWorkspace (no uicache binary needed)
+        let sileoPath = "\(jbBase)/Applications/Sileo.app"
+        log("Registering Sileo via LSApplicationWorkspace...")
+        if let wsClass = NSClassFromString("LSApplicationWorkspace"),
+           let ws = wsClass.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() {
+            let url = URL(fileURLWithPath: sileoPath)
+            let sel = NSSelectorFromString("registerApplicationDictionary:")
+            let dictSel = NSSelectorFromString("installApplication:withOptions:")
+
+            // Try registerApplication first
+            let regSel = NSSelectorFromString("registerBundleWithInfo:")
+            let openSel = NSSelectorFromString("openApplicationWithBundleID:")
+
+            // Simple approach: unregister + register via URL
+            let unregSel = NSSelectorFromString("unregisterApplication:")
+            if ws.responds(to: unregSel) {
+                _ = ws.perform(unregSel, with: url)
+            }
+
+            let installSel = NSSelectorFromString("registerApplicationDictionary:")
+            let pluginSel = NSSelectorFromString("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:")
+
+            // Most reliable: installApplication:withOptions:
+            if ws.responds(to: dictSel) {
+                let opts: [String: Any] = ["CFBundleIdentifier": "org.coolstar.SileoStore"]
+                _ = ws.perform(dictSel, with: url, with: opts)
+                log("installApplication called")
+            }
+
+            // Also try direct register
+            let reg2Sel = NSSelectorFromString("registerPlugin:")
+            if ws.responds(to: reg2Sel) {
+                _ = ws.perform(reg2Sel, with: url)
+            }
+            log("LSApplicationWorkspace registration attempted")
+        } else {
+            log("LSApplicationWorkspace not available")
+        }
+
+        // Also try uicache binary if present
         let uicachePath = "\(jbBase)/usr/bin/uicache"
         if FileManager.default.fileExists(atPath: uicachePath) {
-            log("Running uicache for Sileo...")
+            log("Also running uicache...")
             var pid: pid_t = 0
-            let args: [String] = [uicachePath, "-p", "\(jbBase)/Applications/Sileo.app"]
+            let args: [String] = [uicachePath, "-p", sileoPath]
             let cArgs = args.map { strdup($0) } + [nil]
             let rc = posix_spawn(&pid, uicachePath, nil, nil, cArgs, nil)
             cArgs.forEach { free($0) }
@@ -163,11 +202,7 @@ class BootstrapInstaller {
                 var status: Int32 = 0
                 waitpid(pid, &status, 0)
                 log("uicache exit: \(status)")
-            } else {
-                log("uicache spawn failed: \(rc)")
             }
-        } else {
-            log("uicache not available — respring may be needed")
         }
 
         try? FileManager.default.removeItem(atPath: extractDir)
