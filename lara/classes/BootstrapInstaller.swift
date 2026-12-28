@@ -153,41 +153,7 @@ class BootstrapInstaller {
         // Register Sileo via LSApplicationWorkspace (no uicache binary needed)
         let sileoPath = "\(jbBase)/Applications/Sileo.app"
         log("Registering Sileo via LSApplicationWorkspace...")
-        if let wsClass = NSClassFromString("LSApplicationWorkspace"),
-           let ws = wsClass.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() {
-            let url = URL(fileURLWithPath: sileoPath)
-            let sel = NSSelectorFromString("registerApplicationDictionary:")
-            let dictSel = NSSelectorFromString("installApplication:withOptions:")
-
-            // Try registerApplication first
-            let regSel = NSSelectorFromString("registerBundleWithInfo:")
-            let openSel = NSSelectorFromString("openApplicationWithBundleID:")
-
-            // Simple approach: unregister + register via URL
-            let unregSel = NSSelectorFromString("unregisterApplication:")
-            if ws.responds(to: unregSel) {
-                _ = ws.perform(unregSel, with: url)
-            }
-
-            let installSel = NSSelectorFromString("registerApplicationDictionary:")
-            let pluginSel = NSSelectorFromString("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:")
-
-            // Most reliable: installApplication:withOptions:
-            if ws.responds(to: dictSel) {
-                let opts: [String: Any] = ["CFBundleIdentifier": "org.coolstar.SileoStore"]
-                _ = ws.perform(dictSel, with: url, with: opts)
-                log("installApplication called")
-            }
-
-            // Also try direct register
-            let reg2Sel = NSSelectorFromString("registerPlugin:")
-            if ws.responds(to: reg2Sel) {
-                _ = ws.perform(reg2Sel, with: url)
-            }
-            log("LSApplicationWorkspace registration attempted")
-        } else {
-            log("LSApplicationWorkspace not available")
-        }
+        registerAppAtPath(sileoPath)
 
         // Also try uicache binary if present
         let uicachePath = "\(jbBase)/usr/bin/uicache"
@@ -207,6 +173,39 @@ class BootstrapInstaller {
 
         try? FileManager.default.removeItem(atPath: extractDir)
         return BootstrapResult(success: true, error: nil)
+    }
+
+    // MARK: - App Registration
+
+    private static func registerAppAtPath(_ path: String) {
+        guard let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type else {
+            log("LSApplicationWorkspace not available")
+            return
+        }
+        let defaultWSSel = NSSelectorFromString("defaultWorkspace")
+        guard wsClass.responds(to: defaultWSSel),
+              let wsObj = wsClass.perform(defaultWSSel)?.takeUnretainedValue() as? NSObject else {
+            log("Could not get defaultWorkspace")
+            return
+        }
+        let url = URL(fileURLWithPath: path) as NSURL
+
+        // unregisterApplication:
+        let unregSel = NSSelectorFromString("unregisterApplication:")
+        if wsObj.responds(to: unregSel) {
+            _ = wsObj.perform(unregSel, with: url)
+            log("unregisterApplication done")
+        }
+
+        // installApplication:withOptions:
+        let installSel = NSSelectorFromString("installApplication:withOptions:")
+        if wsObj.responds(to: installSel) {
+            let opts = NSDictionary()
+            _ = wsObj.perform(installSel, with: url, with: opts)
+            log("installApplication done")
+        }
+
+        log("App registration attempted for \(path)")
     }
 
     // MARK: - Zip Extraction (uses built-in Foundation)
