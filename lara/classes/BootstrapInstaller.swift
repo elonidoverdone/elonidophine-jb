@@ -16,8 +16,9 @@ struct BootstrapResult {
 
 class BootstrapInstaller {
 
-    // Procursus bootstrap repackaged as zip (from our release)
-    static let bootstrapURL = "https://github.com/elonidoverdone/elonidophine-jb/releases/download/v1.0.0/bootstrap.zip"
+    // Procursus bootstrap repackaged as zip (from our public release)
+    // Use API URL which handles redirects better on iOS
+    static let bootstrapURL = "https://api.github.com/repos/elonidoverdone/elonidophine-jb/releases/assets/961051062"
     // Sileo latest .deb
     static let sileoDebURL = "https://github.com/Sileo/Sileo/releases/latest/download/org.coolstar.sileo_2.6_iphoneos-arm64.deb"
 
@@ -53,9 +54,10 @@ class BootstrapInstaller {
             return BootstrapResult(success: false, error: "Failed to download bootstrap")
         }
 
-        // 2. Create /var/jb directory structure
+        // 2. Create /var/jb directory structure via POSIX (sandbox is escaped)
         log("Creating bootstrap directories...")
-        let _ = mgr.vfswrite(path: "\(jbBase)/.bootstrap_marker", data: Data("elonidophine\n".utf8))
+        try? FileManager.default.createDirectory(atPath: jbBase, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: "\(jbBase)/.bootstrap_marker", contents: Data("elonidophine\n".utf8))
 
         // 3. Extract zip in app container then copy via VFS
         log("Extracting bootstrap locally...")
@@ -68,9 +70,9 @@ class BootstrapInstaller {
             return BootstrapResult(success: false, error: "Failed to extract bootstrap zip")
         }
 
-        // 4. Copy extracted files to device via VFS
-        log("Copying bootstrap to device via VFS (this may take a while)...")
-        let copyCount = copyTreeVFS(mgr: mgr, localRoot: extractDir, remotePath: jbBase)
+        // 4. Copy extracted files to device via POSIX (sandbox escaped)
+        log("Copying bootstrap to device (this may take a while)...")
+        let copyCount = copyTreePOSIX(localRoot: extractDir, remotePath: jbBase)
         log("Copied \(copyCount) files")
 
         if copyCount == 0 {
@@ -79,8 +81,8 @@ class BootstrapInstaller {
 
         // 5. Create /var/jb symlink
         log("Creating /var/jb symlink...")
-        let symlinkData = Data(jbBase.utf8)
-        let _ = mgr.vfswrite(path: bootstrapPath, data: symlinkData)
+        try? FileManager.default.removeItem(atPath: bootstrapPath)
+        try? FileManager.default.createSymbolicLink(atPath: bootstrapPath, withDestinationPath: jbBase)
 
         // 6. Install Sileo
         let sileoResult = installSileo(mgr: mgr)
@@ -105,10 +107,12 @@ class BootstrapInstaller {
             return BootstrapResult(success: false, error: "Failed to read Sileo deb")
         }
 
-        // Write deb to device
+        // Write deb to device via POSIX
         let remoteDeb = "\(jbBase)/var/cache/apt/archives/Sileo.deb"
         log("Copying Sileo deb to device...")
-        let _ = mgr.vfswrite(path: remoteDeb, data: debData)
+        let debDir = (remoteDeb as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: debDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: remoteDeb, contents: debData)
 
         // Extract deb locally and copy Sileo.app via VFS
         let extractDir = NSTemporaryDirectory() + "sileo_extract"
@@ -121,11 +125,12 @@ class BootstrapInstaller {
         let sileoAppLocal = extractDir + "/Applications/Sileo.app"
         if FileManager.default.fileExists(atPath: sileoAppLocal) {
             log("Copying Sileo.app to device...")
-            let count = copyTreeVFS(mgr: mgr, localRoot: sileoAppLocal, remotePath: "\(jbBase)/Applications/Sileo.app")
+            let count = copyTreePOSIX(localRoot: sileoAppLocal, remotePath: "\(jbBase)/Applications/Sileo.app")
             log("Sileo: copied \(count) files")
         } else {
             log("Warning: Sileo.app not found in deb, trying direct copy")
-            let _ = mgr.vfswrite(path: "\(jbBase)/Applications/Sileo.app/.installed", data: Data("1".utf8))
+            try? FileManager.default.createDirectory(atPath: "\(jbBase)/Applications/Sileo.app", withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: "\(jbBase)/Applications/Sileo.app/.installed", contents: Data("1".utf8))
         }
 
         try? FileManager.default.removeItem(atPath: extractDir)
@@ -269,11 +274,12 @@ class BootstrapInstaller {
         }
     }
 
-    // MARK: - VFS Copy Tree
+    // MARK: - POSIX Copy Tree (uses FileManager after sandbox escape)
 
     @discardableResult
-    private static func copyTreeVFS(mgr: laramgr, localRoot: String, remotePath: String) -> Int {
+    private static func copyTreePOSIX(localRoot: String, remotePath: String) -> Int {
         let fm = FileManager.default
+        try? fm.createDirectory(atPath: remotePath, withIntermediateDirectories: true)
         guard let enumerator = fm.enumerator(atPath: localRoot) else { return 0 }
 
         var count = 0
@@ -284,12 +290,15 @@ class BootstrapInstaller {
             var isDir: ObjCBool = false
             fm.fileExists(atPath: localFile, isDirectory: &isDir)
 
-            if !isDir.boolValue, let data = fm.contents(atPath: localFile) {
-                if mgr.vfswrite(path: remoteFile, data: data) {
-                    count += 1
-                    if count % 100 == 0 {
-                        log("Progress: \(count) files copied...")
-                    }
+            if isDir.boolValue {
+                try? fm.createDirectory(atPath: remoteFile, withIntermediateDirectories: true)
+            } else if let data = fm.contents(atPath: localFile) {
+                let parentDir = (remoteFile as NSString).deletingLastPathComponent
+                try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+                fm.createFile(atPath: remoteFile, contents: data)
+                count += 1
+                if count % 200 == 0 {
+                    log("Progress: \(count) files copied...")
                 }
             }
         }
@@ -299,9 +308,7 @@ class BootstrapInstaller {
     // MARK: - Helpers
 
     private static func fileExists(mgr: laramgr, path: String) -> Bool {
-        let listing = mgr.vfslistdir(path: (path as NSString).deletingLastPathComponent)
-        let filename = (path as NSString).lastPathComponent
-        return listing?.contains(where: { $0.name == filename }) ?? false
+        return FileManager.default.fileExists(atPath: path)
     }
 
     private static func downloadFile(url urlString: String, name: String) -> String? {
@@ -314,7 +321,12 @@ class BootstrapInstaller {
         let semaphore = DispatchSemaphore(value: 0)
         var resultPath: String?
 
-        let task = URLSession.shared.downloadTask(with: url) { tempURL, response, error in
+        var request = URLRequest(url: url)
+        // GitHub API requires Accept header for binary download
+        if urlString.contains("api.github.com") {
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        }
+        let task = URLSession.shared.downloadTask(with: request) { tempURL, response, error in
             defer { semaphore.signal() }
             guard let tempURL = tempURL, error == nil else {
                 log("Download failed: \(error?.localizedDescription ?? "unknown")")
