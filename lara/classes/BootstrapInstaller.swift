@@ -120,9 +120,29 @@ class BootstrapInstaller {
             return BootstrapResult(success: false, error: "Failed to extract Sileo zip")
         }
 
-        let sileoAppLocal = extractDir + "/Sileo.app"
+        // Find Sileo.app — may be at root or nested
+        var sileoAppLocal = extractDir + "/Sileo.app"
+        if !FileManager.default.fileExists(atPath: sileoAppLocal) {
+            // Search for it recursively
+            if let enumerator = FileManager.default.enumerator(atPath: extractDir) {
+                while let item = enumerator.nextObject() as? String {
+                    if item.hasSuffix("Sileo.app") || item.hasSuffix("Sileo.app/") {
+                        let candidate = (extractDir as NSString).appendingPathComponent(item)
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue {
+                            sileoAppLocal = candidate
+                            log("Found Sileo.app at: \(item)")
+                            break
+                        }
+                    }
+                }
+            }
+        }
         guard FileManager.default.fileExists(atPath: sileoAppLocal) else {
-            log("ERROR: Sileo.app not found after extraction")
+            // List what we got
+            if let items = try? FileManager.default.contentsOfDirectory(atPath: extractDir) {
+                log("ERROR: Sileo.app not found. extractDir contains: \(items.prefix(10))")
+            }
             return BootstrapResult(success: false, error: "Sileo.app not in zip")
         }
 
@@ -203,7 +223,7 @@ class BootstrapInstaller {
 
             let nameStart = offset + 30
             guard nameStart + nameLen <= data.count else { break }
-            let name = String(data: data[nameStart..<nameStart+nameLen], encoding: .utf8) ?? ""
+            let name = (String(data: data[nameStart..<nameStart+nameLen], encoding: .utf8) ?? "").replacingOccurrences(of: "\\", with: "/")
 
             let dataStart = nameStart + nameLen + extraLen
             guard dataStart + compressedSize <= data.count else { break }
