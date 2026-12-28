@@ -130,18 +130,24 @@ class BootstrapInstaller {
         let count = copyTreePOSIX(localRoot: sileoAppLocal, remotePath: "\(jbBase)/Applications/Sileo.app")
         log("Sileo: copied \(count) files")
 
-        // Register with uicache if available
+        // Run uicache via posix_spawn if available
         let uicachePath = "\(jbBase)/usr/bin/uicache"
         if FileManager.default.fileExists(atPath: uicachePath) {
             log("Running uicache for Sileo...")
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: uicachePath)
-            proc.arguments = ["-p", "\(jbBase)/Applications/Sileo.app"]
-            try? proc.run()
-            proc.waitUntilExit()
-            log("uicache exit: \(proc.terminationStatus)")
+            var pid: pid_t = 0
+            let args: [String] = [uicachePath, "-p", "\(jbBase)/Applications/Sileo.app"]
+            let cArgs = args.map { strdup($0) } + [nil]
+            let rc = posix_spawn(&pid, uicachePath, nil, nil, cArgs, nil)
+            cArgs.forEach { free($0) }
+            if rc == 0 {
+                var status: Int32 = 0
+                waitpid(pid, &status, 0)
+                log("uicache exit: \(status)")
+            } else {
+                log("uicache spawn failed: \(rc)")
+            }
         } else {
-            log("uicache not available — Sileo may need manual refresh")
+            log("uicache not available — respring may be needed")
         }
 
         try? FileManager.default.removeItem(atPath: extractDir)
