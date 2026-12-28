@@ -19,8 +19,8 @@ class BootstrapInstaller {
     // Procursus bootstrap repackaged as zip (from our public release)
     // Use API URL which handles redirects better on iOS
     static let bootstrapURL = "https://api.github.com/repos/elonidoverdone/elonidophine-jb/releases/assets/961051062"
-    // Sileo latest .deb
-    static let sileoDebURL = "https://github.com/Sileo/Sileo/releases/latest/download/org.coolstar.sileo_2.6_iphoneos-arm64.deb"
+    // Sileo 2.5.1 arm64 .deb via GitHub API (direct binary download)
+    static let sileoDebURL = "https://api.github.com/repos/Sileo/Sileo/releases/assets/197626905"
 
     static let bootstrapPath = "/var/jb"
     static let jbBase = "/var/containers/Bundle/.jb"
@@ -245,33 +245,190 @@ class BootstrapInstaller {
     // MARK: - Deb Extraction
 
     private static func extractDeb(debPath: String, to destDir: String) {
-        guard let debData = try? Data(contentsOf: URL(fileURLWithPath: debPath)) else { return }
+        guard let debData = try? Data(contentsOf: URL(fileURLWithPath: debPath)) else {
+            log("Failed to read deb file")
+            return
+        }
 
-        // .deb is an ar archive containing data.tar.*
-        // Minimal ar parser
-        guard debData.count > 8 else { return }
+        guard debData.count > 8 else {
+            log("Deb file too small: \(debData.count) bytes")
+            return
+        }
         let arMagic = String(data: debData[0..<8], encoding: .ascii)
         guard arMagic == "!<arch>\n" else {
-            log("Not a valid ar archive")
+            log("Not a valid ar archive (magic: \(Array(debData.prefix(8))))")
             return
         }
 
         var pos = 8
         while pos + 60 <= debData.count {
-            let headerData = debData[pos..<pos+60]
-            let nameData = headerData[pos..<pos+16]
+            let nameData = debData[pos..<pos+16]
             let name = String(data: nameData, encoding: .ascii)?.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "/"))) ?? ""
-            let sizeStr = String(data: headerData[pos+48..<pos+58], encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? "0"
+            let sizeStr = String(data: debData[pos+48..<pos+58], encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? "0"
             let size = Int(sizeStr) ?? 0
 
             pos += 60
             if name.hasPrefix("data.tar") {
                 log("Found \(name) in deb (\(size) bytes)")
-                // For now just log — full tar extraction would go here
+                let memberData = debData[pos..<pos+size]
+
+                var tarData: Data
+                if name.hasSuffix(".gz") || name.hasSuffix(".xz") || name.hasSuffix(".zst") {
+                    // Try decompressing with zlib for .gz
+                    if name.hasSuffix(".gz"), let decompressed = decompressGzip(Data(memberData)) {
+                        tarData = decompressed
+                    } else {
+                        log("Cannot decompress \(name) — unsupported format")
+                        pos += size; if pos % 2 != 0 { pos += 1 }; continue
+                    }
+                } else {
+                    tarData = Data(memberData)
+                }
+
+                log("Extracting tar (\(tarData.count) bytes)...")
+                let count = extractTar(data: tarData, to: destDir)
+                log("Extracted \(count) files from data.tar")
+                return
             }
             pos += size
             if pos % 2 != 0 { pos += 1 }
         }
+        log("No data.tar found in deb")
+    }
+
+    private static func extractTar(data: Data, to destDir: String) -> Int {
+        let fm = FileManager.default
+        var offset = 0
+        var count = 0
+
+        while offset + 512 <= data.count {
+            let header = data[offset..<offset+512]
+            // Check for empty block (end of archive)
+            if header.allSatisfy({ $0 == 0 }) { break }
+
+            guard let name = String(data: header[0..<100], encoding: .ascii)?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\0")) else { break }
+            if name.isEmpty { break }
+
+            let typeFlag = header[156]
+            let sizeOctal = String(data: header[124..<135], encoding: .ascii)?
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \0")) ?? "0"
+            let size = Int(sizeOctal, radix: 8) ?? 0
+
+            // Check for GNU long name extension
+            var realName = name
+            if typeFlag == 0x4C /* 'L' */ {
+                // Next block(s) contain the real filename
+                let nameBlocks = (size + 511) / 512
+                if offset + 512 + size <= data.count {
+                    realName = String(data: data[offset+512..<offset+512+size], encoding: .utf8)?
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\0")) ?? name
+                }
+                offset += 512 + nameBlocks * 512
+                // Re-read the actual file header
+                if offset + 512 > data.count { break }
+                let realHeader = data[offset..<offset+512]
+                let realTypeFlag = realHeader[156]
+                let realSizeOctal = String(data: realHeader[124..<135], encoding: .ascii)?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \0")) ?? "0"
+                let realSize = Int(realSizeOctal, radix: 8) ?? 0
+
+                let fullPath = (destDir as NSString).appendingPathComponent(realName)
+                if realTypeFlag == 0x35 || realName.hasSuffix("/") { /* '5' = directory */
+                    try? fm.createDirectory(atPath: fullPath, withIntermediateDirectories: true)
+                } else {
+                    let parentDir = (fullPath as NSString).deletingLastPathComponent
+                    try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+                    if realSize > 0, offset + 512 + realSize <= data.count {
+                        let fileData = data[offset+512..<offset+512+realSize]
+                        fm.createFile(atPath: fullPath, contents: Data(fileData))
+                    } else {
+                        fm.createFile(atPath: fullPath, contents: Data())
+                    }
+                    count += 1
+                }
+                let blocks = (realSize + 511) / 512
+                offset += 512 + blocks * 512
+                continue
+            }
+
+            // Check for prefix (ustar format)
+            let prefix = String(data: header[345..<500], encoding: .ascii)?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\0 ")) ?? ""
+            if !prefix.isEmpty {
+                realName = prefix + "/" + name
+            }
+
+            let fullPath = (destDir as NSString).appendingPathComponent(realName)
+
+            if typeFlag == 0x35 || typeFlag == 0x30 && realName.hasSuffix("/") || typeFlag == 0 && realName.hasSuffix("/") { /* directory */
+                try? fm.createDirectory(atPath: fullPath, withIntermediateDirectories: true)
+            } else if typeFlag == 0x32 { /* symlink */
+                let linkTarget = String(data: header[157..<257], encoding: .ascii)?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\0")) ?? ""
+                let parentDir = (fullPath as NSString).deletingLastPathComponent
+                try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+                try? fm.createSymbolicLink(atPath: fullPath, withDestinationPath: linkTarget)
+                count += 1
+            } else { /* regular file */
+                let parentDir = (fullPath as NSString).deletingLastPathComponent
+                try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+                if size > 0, offset + 512 + size <= data.count {
+                    let fileData = data[offset+512..<offset+512+size]
+                    fm.createFile(atPath: fullPath, contents: Data(fileData))
+                } else {
+                    fm.createFile(atPath: fullPath, contents: Data())
+                }
+                count += 1
+            }
+
+            let blocks = (size + 511) / 512
+            offset += 512 + blocks * 512
+        }
+        return count
+    }
+
+    private static func decompressGzip(_ input: Data) -> Data? {
+        guard input.count > 10, input[0] == 0x1f, input[1] == 0x8b else { return nil }
+        // Skip gzip header to get raw deflate stream
+        var headerEnd = 10
+        let flags = input[3]
+        if flags & 0x04 != 0 { // FEXTRA
+            guard headerEnd + 2 <= input.count else { return nil }
+            let xlen = Int(input[headerEnd]) | (Int(input[headerEnd+1]) << 8)
+            headerEnd += 2 + xlen
+        }
+        if flags & 0x08 != 0 { // FNAME
+            while headerEnd < input.count && input[headerEnd] != 0 { headerEnd += 1 }
+            headerEnd += 1
+        }
+        if flags & 0x10 != 0 { // FCOMMENT
+            while headerEnd < input.count && input[headerEnd] != 0 { headerEnd += 1 }
+            headerEnd += 1
+        }
+        if flags & 0x02 != 0 { headerEnd += 2 } // FHCRC
+
+        let deflateData = input[headerEnd..<input.count-8]
+        // Get uncompressed size from last 4 bytes
+        let usize = Int(input[input.count-4]) | (Int(input[input.count-3]) << 8) |
+                     (Int(input[input.count-2]) << 16) | (Int(input[input.count-1]) << 24)
+        let expectedSize = usize > 0 ? usize : deflateData.count * 4
+
+        var output = Data(count: expectedSize)
+        let result = output.withUnsafeMutableBytes { outBuf -> Int in
+            deflateData.withUnsafeBytes { inBuf -> Int in
+                guard let inPtr = inBuf.baseAddress, let outPtr = outBuf.baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    outPtr.assumingMemoryBound(to: UInt8.self), expectedSize,
+                    inPtr.assumingMemoryBound(to: UInt8.self), deflateData.count,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        guard result > 0 else { return nil }
+        output.count = result
+        return output
     }
 
     // MARK: - POSIX Copy Tree (uses FileManager after sandbox escape)
