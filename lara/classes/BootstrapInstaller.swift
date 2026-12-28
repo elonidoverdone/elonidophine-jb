@@ -19,8 +19,8 @@ class BootstrapInstaller {
     // Procursus bootstrap repackaged as zip (from our public release)
     // Use API URL which handles redirects better on iOS
     static let bootstrapURL = "https://api.github.com/repos/elonidoverdone/elonidophine-jb/releases/assets/961051062"
-    // Sileo 2.5.1 arm64 .deb via GitHub API (direct binary download)
-    static let sileoDebURL = "https://api.github.com/repos/Sileo/Sileo/releases/assets/197626905"
+    // Sileo 2.5.1 arm64 — bundled as Sileo.app.zip in app resources
+    static let sileoDebURL = "" // unused, Sileo extracted from bundle
 
     static let bootstrapPath = "/var/jb"
     static let jbBase = "/var/containers/Bundle/.jb"
@@ -98,44 +98,53 @@ class BootstrapInstaller {
     // MARK: - Sileo Install
 
     private static func installSileo(mgr: laramgr) -> BootstrapResult {
-        log("Downloading Sileo...")
-        guard let debPath = downloadFile(url: sileoDebURL, name: "Sileo.deb") else {
-            return BootstrapResult(success: false, error: "Failed to download Sileo")
+        log("Installing Sileo from bundle...")
+
+        // Extract Sileo.app.zip from app bundle
+        guard let zipURL = Bundle.main.url(forResource: "Sileo.app", withExtension: "zip") else {
+            log("ERROR: Sileo.app.zip not found in bundle")
+            return BootstrapResult(success: false, error: "Sileo.app.zip not in bundle")
         }
 
-        guard let debData = try? Data(contentsOf: URL(fileURLWithPath: debPath)) else {
-            return BootstrapResult(success: false, error: "Failed to read Sileo deb")
+        guard let zipData = try? Data(contentsOf: zipURL) else {
+            log("ERROR: Failed to read Sileo.app.zip")
+            return BootstrapResult(success: false, error: "Failed to read Sileo zip")
         }
+        log("Sileo.app.zip: \(zipData.count) bytes")
 
-        // Write deb to device via POSIX
-        let remoteDeb = "\(jbBase)/var/cache/apt/archives/Sileo.deb"
-        log("Copying Sileo deb to device...")
-        let debDir = (remoteDeb as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: debDir, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: remoteDeb, contents: debData)
-
-        // Extract deb locally and copy Sileo.app via VFS
         let extractDir = NSTemporaryDirectory() + "sileo_extract"
         try? FileManager.default.removeItem(atPath: extractDir)
         try? FileManager.default.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
 
-        extractDeb(debPath: debPath, to: extractDir)
+        guard parseAndExtractZip(data: zipData, to: extractDir) else {
+            return BootstrapResult(success: false, error: "Failed to extract Sileo zip")
+        }
 
-        // Copy Sileo.app files
-        let sileoAppLocal = extractDir + "/Applications/Sileo.app"
-        if FileManager.default.fileExists(atPath: sileoAppLocal) {
-            log("Copying Sileo.app to device...")
-            let count = copyTreePOSIX(localRoot: sileoAppLocal, remotePath: "\(jbBase)/Applications/Sileo.app")
-            log("Sileo: copied \(count) files")
+        let sileoAppLocal = extractDir + "/Sileo.app"
+        guard FileManager.default.fileExists(atPath: sileoAppLocal) else {
+            log("ERROR: Sileo.app not found after extraction")
+            return BootstrapResult(success: false, error: "Sileo.app not in zip")
+        }
+
+        log("Copying Sileo.app to \(jbBase)/Applications/...")
+        let count = copyTreePOSIX(localRoot: sileoAppLocal, remotePath: "\(jbBase)/Applications/Sileo.app")
+        log("Sileo: copied \(count) files")
+
+        // Register with uicache if available
+        let uicachePath = "\(jbBase)/usr/bin/uicache"
+        if FileManager.default.fileExists(atPath: uicachePath) {
+            log("Running uicache for Sileo...")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: uicachePath)
+            proc.arguments = ["-p", "\(jbBase)/Applications/Sileo.app"]
+            try? proc.run()
+            proc.waitUntilExit()
+            log("uicache exit: \(proc.terminationStatus)")
         } else {
-            log("Warning: Sileo.app not found in deb, trying direct copy")
-            try? FileManager.default.createDirectory(atPath: "\(jbBase)/Applications/Sileo.app", withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: "\(jbBase)/Applications/Sileo.app/.installed", contents: Data("1".utf8))
+            log("uicache not available — Sileo may need manual refresh")
         }
 
         try? FileManager.default.removeItem(atPath: extractDir)
-        try? FileManager.default.removeItem(atPath: debPath)
-
         return BootstrapResult(success: true, error: nil)
     }
 
