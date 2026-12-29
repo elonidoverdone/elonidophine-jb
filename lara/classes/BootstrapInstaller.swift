@@ -25,7 +25,15 @@ class BootstrapInstaller {
     static let bootstrapPath = "/var/jb"
     static let jbBase = "/var/containers/Bundle/.jb"
 
+    private static var isRunning = false
+
     static func install(mgr: laramgr) -> BootstrapResult {
+        guard !isRunning else {
+            log("Bootstrap already in progress, skipping duplicate call")
+            return BootstrapResult(success: true, error: nil)
+        }
+        isRunning = true
+        defer { isRunning = false }
         log("Bootstrap installer starting")
 
         guard mgr.dsready else {
@@ -71,8 +79,11 @@ class BootstrapInstaller {
         }
 
         // 4. Copy extracted files to device via POSIX (sandbox escaped)
-        log("Copying bootstrap to device (this may take a while)...")
-        let copyCount = copyTreePOSIX(localRoot: extractDir, remotePath: jbBase)
+        // Bootstrap zip entries start with ./var/jb/ — use that as the copy root
+        let bootstrapRoot = extractDir + "/var/jb"
+        let actualRoot = FileManager.default.fileExists(atPath: bootstrapRoot) ? bootstrapRoot : extractDir
+        log("Copying bootstrap to device (root=\(actualRoot == bootstrapRoot ? "var/jb" : "direct"))...")
+        let copyCount = copyTreePOSIX(localRoot: actualRoot, remotePath: jbBase)
         log("Copied \(copyCount) files")
 
         if copyCount == 0 {
